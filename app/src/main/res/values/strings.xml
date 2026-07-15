@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Form Filler</string>
+    <string name="accessibility_service_description">Automatically detects and fills form fields in browsers and apps.</string>
+</resources>

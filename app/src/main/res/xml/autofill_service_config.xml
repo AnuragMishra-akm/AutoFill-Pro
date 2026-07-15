@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<autofill-service xmlns:android="http://schemas.android.com/apk/res/android">
+    <compatibility-package android:name="com.android.chrome" />
+    <compatibility-package android:name="com.chrome.beta" />
+    <compatibility-package android:name="com.chrome.dev" />
+    <compatibility-package android:name="com.chrome.canary" />
+    <compatibility-package android:name="com.google.android.apps.docs" />
+</autofill-service>
