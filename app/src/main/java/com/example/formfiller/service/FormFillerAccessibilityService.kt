@@ -9,7 +9,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.Build
 import androidx.core.content.ContextCompat
 import com.example.formfiller.domain.repository.ProfileRepository
 import com.example.formfiller.util.FieldMatcher
@@ -28,13 +27,15 @@ class FormFillerAccessibilityService : AccessibilityService() {
     private lateinit var overlayManager: OverlayManager
     private lateinit var securityManager: SecurityManager
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    
+    private var lastFocusedNodeId: String? = null
+    private var scanJob: Job? = null
 
     private val authReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val result = intent?.getIntExtra("result_code", 0)
             val profileId = intent?.getStringExtra("profile_id")
-            Log.d("FormFiller", "Auth result received: $result, profileId: $profileId")
-            if (result == 1 && profileId != null) { // Auth Success
+            if (result == 1 && profileId != null) {
                 fillAllFields(profileId)
             }
         }
@@ -50,41 +51,56 @@ class FormFillerAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        val node = event.source
-        
         when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                if (node != null) handleNodeFocused(node)
+            AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                event.source?.let {
+                    handleNodeFocused(it)
+                    it.recycle()
+                }
             }
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // If the user clicks an editable field that didn't get focus event
-                if (node != null && (node.isEditable || node.className?.contains("EditText") == true)) {
-                    handleNodeFocused(node)
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // Debounce content changes to avoid blinking and overhead
+                scanJob?.cancel()
+                scanJob = serviceScope.launch {
+                    delay(300)
+                    val root = rootInActiveWindow ?: return@launch
+                    val focusedNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    if (focusedNode != null) {
+                        handleNodeFocused(focusedNode)
+                        focusedNode.recycle()
+                    }
+                    root.recycle()
                 }
             }
         }
     }
 
     private fun handleNodeFocused(node: AccessibilityNodeInfo) {
-        if (node.className?.contains("EditText") == true || node.isEditable) {
+        // Broaden input detection for WebViews (Google Forms)
+        val isInput = node.isEditable || 
+                     node.className?.contains("EditText") == true || 
+                     (node.isFocusable && (node.className?.contains("android.view.View") == true || node.className?.contains("android.webkit.WebView") == true))
+
+        if (isInput) {
             val fieldType = FieldMatcher.match(node)
             if (fieldType != FieldMatcher.FieldType.UNKNOWN) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 
-                // Position it to the right of the field, slightly inside
-                overlayManager.showFillButton(rect.right - 100, rect.top + (rect.height() / 4)) {
-                    Log.d("FormFiller", "Fill button clicked")
-                    val intent = Intent(this, com.example.formfiller.ui.AuthActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (rect.width() > 0 && rect.height() > 0) {
+                    val nodeId = "${node.packageName}_${rect.left}_${rect.top}"
+                    if (nodeId == lastFocusedNodeId) return
+
+                    overlayManager.showFillButton(rect.right - 80, rect.top + (rect.height() / 4)) {
+                        val intent = Intent(this, com.example.formfiller.ui.AuthActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
                     }
-                    startActivity(intent)
+                    lastFocusedNodeId = nodeId
+                    return
                 }
-            } else {
-                overlayManager.hide()
             }
-        } else {
-            overlayManager.hide()
         }
     }
 
@@ -94,11 +110,13 @@ class FormFillerAccessibilityService : AccessibilityService() {
                 val profiles = repository.getProfiles().first()
                 val profile = profiles.find { it.id == profileId } ?: return@launch
 
-                val rootNode = rootInActiveWindow ?: return@launch
                 val editableNodes = mutableListOf<AccessibilityNodeInfo>()
-                findEditableNodes(rootNode, editableNodes)
+                rootInActiveWindow?.let {
+                    findEditableNodes(it, editableNodes)
+                    it.recycle()
+                }
 
-                Log.d("FormFiller", "Found ${editableNodes.size} editable nodes to fill with profile: ${profile.profileName}")
+                Log.d("FormFiller", "Found ${editableNodes.size} editable nodes to fill")
 
                 editableNodes.forEach { node ->
                     val type = FieldMatcher.match(node)
@@ -110,11 +128,16 @@ class FormFillerAccessibilityService : AccessibilityService() {
                                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                                 value
                             )
-                            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+                            val success = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+                            if (!success) {
+                                node.performAction(AccessibilityNodeInfo.ACTION_PASTE, arguments)
+                            }
                         }
                     }
+                    node.recycle()
                 }
                 overlayManager.hide()
+                lastFocusedNodeId = null
             } catch (e: Exception) {
                 Log.e("FormFiller", "Error during fillAllFields", e)
             }
@@ -124,7 +147,11 @@ class FormFillerAccessibilityService : AccessibilityService() {
     private fun findEditableNodes(root: AccessibilityNodeInfo?, list: MutableList<AccessibilityNodeInfo>) {
         if (root == null) return
         
-        if (root.isEditable || root.className?.contains("EditText") == true) {
+        val isInput = root.isEditable || 
+                     root.className?.contains("EditText") == true || 
+                     (root.isFocusable && root.className?.contains("android.view.View") == true)
+        
+        if (isInput) {
             list.add(AccessibilityNodeInfo.obtain(root))
         }
         
@@ -139,6 +166,7 @@ class FormFillerAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         overlayManager.hide()
+        lastFocusedNodeId = null
     }
 
     override fun onDestroy() {
